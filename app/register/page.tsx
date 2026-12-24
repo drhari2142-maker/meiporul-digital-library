@@ -1,14 +1,8 @@
 
 "use client";
 
-import { useRef, useState } from "react";
+import { useEffect, useState } from "react";
 import Link from "next/link";
-import {
-  ConfirmationResult,
-  RecaptchaVerifier,
-  signInWithPhoneNumber,
-} from "firebase/auth";
-import { firebaseAuth } from "@/lib/firebase";
 
 export default function RegisterPage() {
   const [form, setForm] = useState({
@@ -33,9 +27,17 @@ export default function RegisterPage() {
   const [message, setMessage] = useState("");
   const [success, setSuccess] = useState(false);
   const [duplicatePhoneModal, setDuplicatePhoneModal] = useState(false);
+  const [cooldown, setCooldown] = useState(0);
 
-  const confirmationRef = useRef<ConfirmationResult | null>(null);
-  const recaptchaRef = useRef<RecaptchaVerifier | null>(null);
+  useEffect(() => {
+    if (cooldown <= 0) return;
+
+    const timer = window.setTimeout(() => {
+      setCooldown((previous) => Math.max(0, previous - 1));
+    }, 1000);
+
+    return () => window.clearTimeout(timer);
+  }, [cooldown]);
 
   function normalisePhone(phone: string) {
     return phone.trim().replace(/[\s()-]/g, "");
@@ -51,13 +53,13 @@ export default function RegisterPage() {
       setVerifiedPhone("");
       setOtpSent(false);
       setOtp("");
-      confirmationRef.current = null;
+      setCooldown(0);
       setMessage("");
       setDuplicatePhoneModal(false);
     }
 
-    setForm((prev) => ({
-      ...prev,
+    setForm((previous) => ({
+      ...previous,
       [name]: value,
     }));
   }
@@ -81,17 +83,17 @@ export default function RegisterPage() {
       return;
     }
 
+    if (cooldown > 0) {
+      setMessage(`Please wait ${cooldown} seconds before requesting another OTP.`);
+      return;
+    }
+
     setSendingOtp(true);
 
     try {
-      // FIRST: Check whether this phone number is already registered.
-      // This happens before Firebase sends any SMS.
-
       const checkResponse = await fetch("/api/auth/check-phone", {
         method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-        },
+        headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ phone }),
       });
 
@@ -99,13 +101,11 @@ export default function RegisterPage() {
 
       if (!checkResponse.ok) {
         throw new Error(
-          checkData?.error ||
-            "Unable to check this mobile number. Please try again."
+          checkData?.error || "Unable to check this mobile number."
         );
       }
 
       if (checkData?.exists === true) {
-        confirmationRef.current = null;
         setOtpSent(false);
         setOtp("");
         setPhoneVerified(false);
@@ -114,36 +114,37 @@ export default function RegisterPage() {
         return;
       }
 
-      // SECOND: Only unregistered numbers reach Firebase OTP.
+      const response = await fetch("/api/auth/send-whatsapp-otp", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ phone }),
+      });
 
-      if (!recaptchaRef.current) {
-        recaptchaRef.current = new RecaptchaVerifier(
-          firebaseAuth,
-          "recaptcha-container",
-          {
-            size: "normal",
-          }
+      const data = await response.json().catch(() => null);
+
+      if (response.status === 409) {
+        setDuplicatePhoneModal(true);
+        return;
+      }
+
+      if (!response.ok || !data?.success) {
+        if (response.status === 429 && data?.retryAfter) {
+          setCooldown(Number(data.retryAfter));
+        }
+
+        throw new Error(
+          data?.error || "Unable to send WhatsApp OTP. Please try again."
         );
       }
 
-      await recaptchaRef.current.render();
-
-      const confirmation = await signInWithPhoneNumber(
-        firebaseAuth,
-        phone,
-        recaptchaRef.current
-      );
-
-      confirmationRef.current = confirmation;
       setOtpSent(true);
       setPhoneVerified(false);
-      setMessage("OTP sent successfully. Please check your mobile phone.");
+      setVerifiedPhone("");
+      setOtp("");
+      setCooldown(Number(data.retryAfter) || 60);
+      setMessage("WhatsApp OTP sent successfully. Please check your WhatsApp.");
     } catch (error) {
-      console.error("OTP sending error:", error);
-
-      recaptchaRef.current?.clear();
-      recaptchaRef.current = null;
-      confirmationRef.current = null;
+      console.error("WhatsApp OTP sending error:", error);
 
       setMessage(
         error instanceof Error
@@ -159,7 +160,9 @@ export default function RegisterPage() {
     setMessage("");
     setSuccess(false);
 
-    if (!confirmationRef.current) {
+    const phone = normalisePhone(form.phone);
+
+    if (!otpSent) {
       setMessage("Please request an OTP first.");
       return;
     }
@@ -172,35 +175,22 @@ export default function RegisterPage() {
     setVerifyingOtp(true);
 
     try {
-      const result = await confirmationRef.current.confirm(otp.trim());
-
-      const idToken = await result.user.getIdToken();
-
-      const response = await fetch("/api/auth/verify-phone", {
+      const response = await fetch("/api/auth/verify-whatsapp-otp", {
         method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-        },
-        body: JSON.stringify({ idToken }),
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          phone,
+          otp: otp.trim(),
+        }),
       });
 
       const data = await response.json().catch(() => null);
 
-      if (response.status === 409) {
-        confirmationRef.current = null;
-        setOtpSent(false);
-        setOtp("");
-        setDuplicatePhoneModal(true);
-        return;
-      }
-
       if (!response.ok || data?.verified !== true) {
         throw new Error(
-          data?.error || "Phone verification could not be completed."
+          data?.error || "WhatsApp verification could not be completed."
         );
       }
-
-      const phone = normalisePhone(form.phone);
 
       if (data.phone !== phone) {
         throw new Error("Verified phone number does not match.");
@@ -210,10 +200,9 @@ export default function RegisterPage() {
       setVerifiedPhone(phone);
       setOtpSent(false);
       setOtp("");
-      setMessage("Mobile number verified successfully.");
-      confirmationRef.current = null;
+      setMessage("WhatsApp number verified successfully.");
     } catch (error) {
-      console.error("OTP verification error:", error);
+      console.error("WhatsApp OTP verification error:", error);
 
       setMessage(
         error instanceof Error
@@ -233,7 +222,7 @@ export default function RegisterPage() {
     const phone = normalisePhone(form.phone);
 
     if (!phoneVerified || verifiedPhone !== phone) {
-      setMessage("Please verify your mobile number before registering.");
+      setMessage("Please verify your WhatsApp number before registering.");
       return;
     }
 
@@ -259,23 +248,10 @@ export default function RegisterPage() {
     setLoading(true);
 
     try {
-      const currentUser = firebaseAuth.currentUser;
-
-      if (!currentUser || currentUser.phoneNumber !== verifiedPhone) {
-        throw new Error(
-          "Your phone verification session has expired. Please verify again."
-        );
-      }
-
-      const idToken = await currentUser.getIdToken(true);
-
       const response = await fetch("/api/auth/register", {
         method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-        },
+        headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
-          idToken,
           full_name: form.full_name.trim(),
           age: Number(form.age),
           gender: form.gender,
@@ -295,7 +271,7 @@ export default function RegisterPage() {
 
       setSuccess(true);
       setMessage(
-        "Registration submitted successfully! Please check your email and click the verification link to activate your account. You can log in after verification."
+        "Registration submitted successfully! Please check your email and click the verification link to activate your account."
       );
 
       setForm({
@@ -314,9 +290,7 @@ export default function RegisterPage() {
       setVerifiedPhone("");
       setOtpSent(false);
       setOtp("");
-      confirmationRef.current = null;
-
-      await firebaseAuth.signOut();
+      setCooldown(0);
     } catch (error) {
       console.error("Registration error:", error);
 
@@ -392,7 +366,7 @@ export default function RegisterPage() {
 
             <div className="space-y-3">
               <label className="block text-sm font-semibold text-[#173B3D]">
-                Mobile number
+                WhatsApp mobile number
               </label>
 
               <div className="flex flex-col gap-2 sm:flex-row">
@@ -412,24 +386,24 @@ export default function RegisterPage() {
                   <button
                     type="button"
                     onClick={handleSendOtp}
-                    disabled={sendingOtp || loading}
+                    disabled={sendingOtp || loading || cooldown > 0}
                     className="shrink-0 rounded-xl bg-[#087F83] px-5 py-3 font-bold text-white transition hover:bg-[#073F43] disabled:opacity-60"
                   >
                     {sendingOtp
-                      ? "Checking..."
-                      : otpSent
-                        ? "Resend OTP"
-                        : "Send OTP"}
+                      ? "Sending..."
+                      : cooldown > 0
+                        ? `Wait ${cooldown}s`
+                        : otpSent
+                          ? "Resend OTP"
+                          : "Send WhatsApp OTP"}
                   </button>
                 )}
               </div>
 
-              <div id="recaptcha-container" />
-
               {otpSent && !phoneVerified && (
                 <div className="space-y-3 rounded-xl border border-[#DCE9E7] bg-[#F4F8F7] p-4">
                   <p className="text-sm font-semibold text-[#173B3D]">
-                    Enter the six-digit OTP sent to your mobile.
+                    Enter the six-digit OTP sent to your WhatsApp.
                   </p>
 
                   <input
@@ -453,12 +427,17 @@ export default function RegisterPage() {
                   >
                     {verifyingOtp ? "Verifying..." : "Verify OTP"}
                   </button>
+
+                  <p className="text-center text-xs text-[#718184]">
+                    OTP expires in 10 minutes. You can request another after
+                    the cooldown.
+                  </p>
                 </div>
               )}
 
               {phoneVerified && (
                 <div className="rounded-xl border border-[#B7E2D5] bg-[#EAF6F2] p-3 text-sm font-semibold text-[#087F55]">
-                  ✓ Mobile number verified: {verifiedPhone}
+                  ✓ WhatsApp number verified: {verifiedPhone}
                   <button
                     type="button"
                     onClick={() => {
@@ -466,7 +445,8 @@ export default function RegisterPage() {
                       setVerifiedPhone("");
                       setOtpSent(false);
                       setOtp("");
-                      confirmationRef.current = null;
+                      setCooldown(0);
+                      setMessage("");
                     }}
                     className="ml-3 font-bold underline"
                   >
@@ -547,7 +527,7 @@ export default function RegisterPage() {
 
             {!phoneVerified && (
               <p className="text-center text-xs text-[#718184]">
-                Verify your mobile number to enable registration.
+                Verify your WhatsApp number to enable registration.
               </p>
             )}
           </form>

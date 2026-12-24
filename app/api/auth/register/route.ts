@@ -1,7 +1,6 @@
 
 import { NextResponse } from "next/server";
 import { createClient } from "@supabase/supabase-js";
-import { firebaseAdminAuth } from "@/lib/firebase-admin";
 
 export const runtime = "nodejs";
 
@@ -10,7 +9,6 @@ export async function POST(request: Request) {
     const body = await request.json();
 
     const {
-      idToken,
       full_name,
       age,
       gender,
@@ -21,13 +19,16 @@ export async function POST(request: Request) {
       password,
     } = body;
 
-    // Validate required fields.
+    const verifiedPhone =
+      typeof phone === "string"
+        ? phone.trim().replace(/[\s()-]/g, "")
+        : "";
+
     if (
-      !idToken ||
       !full_name ||
       !age ||
       !gender ||
-      !phone ||
+      !verifiedPhone ||
       !college_name ||
       !mbbs_batch ||
       !email ||
@@ -39,6 +40,13 @@ export async function POST(request: Request) {
       );
     }
 
+    if (!/^\+[1-9]\d{7,14}$/.test(verifiedPhone)) {
+      return NextResponse.json(
+        { error: "Enter a valid mobile number with country code." },
+        { status: 400 }
+      );
+    }
+
     if (String(password).length < 8) {
       return NextResponse.json(
         { error: "Password must contain at least 8 characters." },
@@ -46,20 +54,17 @@ export async function POST(request: Request) {
       );
     }
 
-    // Verify Firebase token on the server.
-    const decoded = await firebaseAdminAuth.verifyIdToken(idToken);
-
-    const verifiedPhone = decoded.phone_number;
-
-    if (!verifiedPhone || verifiedPhone !== phone.trim()) {
+    if (
+      !Number.isInteger(Number(age)) ||
+      Number(age) < 16 ||
+      Number(age) > 100
+    ) {
       return NextResponse.json(
-        { error: "Mobile number verification does not match." },
-        { status: 403 }
+        { error: "Enter a valid age." },
+        { status: 400 }
       );
     }
 
-    // Use the public Supabase key for normal sign-up.
-    // The database trigger independently enforces phone verification.
     const supabaseUrl = process.env.NEXT_PUBLIC_SUPABASE_URL;
     const anonKey = process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY;
 
@@ -114,7 +119,10 @@ export async function POST(request: Request) {
     console.error("Registration failed:", error);
 
     return NextResponse.json(
-      { error: "Registration failed. Please verify your details and try again." },
+      {
+        error:
+          "Registration failed. Please verify your details and try again.",
+      },
       { status: 400 }
     );
   }
