@@ -6,23 +6,27 @@ import { createClient as createSupabaseClient } from "@supabase/supabase-js";
 export const runtime = "nodejs";
 
 export async function POST(request: Request) {
+  console.log("[MEIPORUL WEBHOOK] Request received");
+
   try {
-    // 1. Read the original request body
+    // 1. Read the original, unmodified request body
     const rawBody = await request.text();
     const signature = request.headers.get("x-razorpay-signature");
 
     if (!signature) {
+      console.error("[MEIPORUL WEBHOOK] Missing signature");
+
       return NextResponse.json(
         { error: "Missing webhook signature." },
         { status: 400 }
       );
     }
 
-    // 2. Get webhook secret
+    // 2. Load webhook secret
     const webhookSecret = process.env.RAZORPAY_WEBHOOK_SECRET;
 
     if (!webhookSecret) {
-      console.error("Razorpay webhook secret is missing.");
+      console.error("[MEIPORUL WEBHOOK] Webhook secret missing");
 
       return NextResponse.json(
         { error: "Webhook configuration is incomplete." },
@@ -42,42 +46,55 @@ export async function POST(request: Request) {
       receivedBuffer.length !== expectedBuffer.length ||
       !timingSafeEqual(expectedBuffer, receivedBuffer)
     ) {
+      console.error("[MEIPORUL WEBHOOK] Invalid signature");
+
       return NextResponse.json(
         { error: "Invalid webhook signature." },
         { status: 400 }
       );
     }
 
-    // 4. Parse verified event
+    console.log("[MEIPORUL WEBHOOK] Signature verified");
+
+    // 4. Parse event after signature verification
     const event = JSON.parse(rawBody);
 
-    // 5. Acknowledge failed attempts.
-    // Keep the order pending because another attempt may succeed.
+    console.log("[MEIPORUL WEBHOOK] Event:", event.event);
+
+    // 5. Acknowledge failed payment events
+    // A failed attempt may be followed by a successful payment.
     if (event.event === "payment.failed") {
+      console.log("[MEIPORUL WEBHOOK] Failed payment event acknowledged");
+
       return NextResponse.json({
         success: true,
         message: "Failed payment event acknowledged.",
       });
     }
 
-    // Only process payment.captured in this handler
+    // 6. Ignore events we do not process
     if (event.event !== "payment.captured") {
+      console.log("[MEIPORUL WEBHOOK] Event ignored:", event.event);
+
       return NextResponse.json({
         success: true,
         message: "Event ignored.",
       });
     }
 
+    // 7. Extract captured payment
     const payment = event.payload?.payment?.entity;
 
     if (!payment) {
+      console.error("[MEIPORUL WEBHOOK] Payment information missing");
+
       return NextResponse.json(
         { error: "Payment information missing." },
         { status: 400 }
       );
     }
 
-    // 6. Validate captured payment
+    // 8. Validate captured payment
     if (
       payment.status !== "captured" ||
       payment.captured !== true ||
@@ -85,18 +102,20 @@ export async function POST(request: Request) {
       typeof payment.id !== "string" ||
       payment.currency !== "INR"
     ) {
+      console.error("[MEIPORUL WEBHOOK] Invalid captured payment");
+
       return NextResponse.json(
-        { error: "Invalid captured payment details." },
+        { error: "Payment is not a valid captured payment." },
         { status: 400 }
       );
     }
 
-    // 7. Check Supabase configuration
+    // 9. Check Supabase configuration
     const supabaseUrl = process.env.NEXT_PUBLIC_SUPABASE_URL;
     const serviceKey = process.env.SUPABASE_SERVICE_ROLE_KEY;
 
     if (!supabaseUrl || !serviceKey) {
-      console.error("Supabase webhook configuration is incomplete.");
+      console.error("[MEIPORUL WEBHOOK] Supabase configuration missing");
 
       return NextResponse.json(
         { error: "Database configuration is incomplete." },
@@ -104,6 +123,7 @@ export async function POST(request: Request) {
       );
     }
 
+    // 10. Create privileged Supabase client
     const admin = createSupabaseClient(supabaseUrl, serviceKey, {
       auth: {
         autoRefreshToken: false,
@@ -111,7 +131,7 @@ export async function POST(request: Request) {
       },
     });
 
-    // 8. Find matching purchase
+    // 11. Find purchase using Razorpay order ID
     const { data: purchase, error: lookupError } = await admin
       .from("purchases")
       .select(
@@ -121,7 +141,7 @@ export async function POST(request: Request) {
       .maybeSingle();
 
     if (lookupError) {
-      console.error("WEBHOOK PURCHASE LOOKUP ERROR:", lookupError);
+      console.error("[MEIPORUL WEBHOOK] Purchase lookup failed:", lookupError);
 
       return NextResponse.json(
         { error: "Could not retrieve purchase." },
@@ -130,7 +150,7 @@ export async function POST(request: Request) {
     }
 
     if (!purchase) {
-      console.error("Unknown Razorpay order:", payment.order_id);
+      console.error("[MEIPORUL WEBHOOK] Purchase not found");
 
       return NextResponse.json(
         { error: "Purchase not found." },
@@ -138,14 +158,14 @@ export async function POST(request: Request) {
       );
     }
 
-    // 9. Verify amount
+    // 12. Verify amount
     const expectedAmount = Number(purchase.amount_inr) * 100;
 
     if (
       !Number.isSafeInteger(expectedAmount) ||
       payment.amount !== expectedAmount
     ) {
-      console.error("WEBHOOK AMOUNT MISMATCH:", payment.order_id);
+      console.error("[MEIPORUL WEBHOOK] Amount mismatch");
 
       return NextResponse.json(
         { error: "Payment amount does not match purchase." },
@@ -153,16 +173,18 @@ export async function POST(request: Request) {
       );
     }
 
-    // 10. Idempotency: repeated delivery of the same event
+    // 13. Idempotency: avoid processing the same payment twice
     if (purchase.status === "paid") {
       if (purchase.razorpay_payment_id === payment.id) {
+        console.log("[MEIPORUL WEBHOOK] Payment already recorded");
+
         return NextResponse.json({
           success: true,
           message: "Payment already recorded.",
         });
       }
 
-      console.error("Different payment received for paid purchase.");
+      console.error("[MEIPORUL WEBHOOK] Purchase already paid with another payment");
 
       return NextResponse.json(
         { error: "Purchase already completed with another payment." },
@@ -171,13 +193,15 @@ export async function POST(request: Request) {
     }
 
     if (purchase.status !== "pending") {
+      console.error("[MEIPORUL WEBHOOK] Purchase is not pending");
+
       return NextResponse.json(
         { error: "Purchase is not awaiting payment." },
         { status: 409 }
       );
     }
 
-    // 11. Update purchase atomically from pending to paid
+    // 14. Record successful payment
     const { data: updatedPurchase, error: updateError } = await admin
       .from("purchases")
       .update({
@@ -191,7 +215,7 @@ export async function POST(request: Request) {
       .maybeSingle();
 
     if (updateError) {
-      console.error("WEBHOOK PURCHASE UPDATE ERROR:", updateError);
+      console.error("[MEIPORUL WEBHOOK] Database update failed:", updateError);
 
       return NextResponse.json(
         { error: "Could not update purchase." },
@@ -200,20 +224,42 @@ export async function POST(request: Request) {
     }
 
     if (!updatedPurchase) {
-      // Another request may have completed verification simultaneously.
-      // Razorpay can retry this event safely.
+      // Another verified request may have updated this purchase first.
+      const { data: latestPurchase, error: latestError } = await admin
+        .from("purchases")
+        .select("status, razorpay_payment_id")
+        .eq("id", purchase.id)
+        .maybeSingle();
+
+      if (
+        !latestError &&
+        latestPurchase?.status === "paid" &&
+        latestPurchase.razorpay_payment_id === payment.id
+      ) {
+        console.log("[MEIPORUL WEBHOOK] Payment already recorded by another request");
+
+        return NextResponse.json({
+          success: true,
+          message: "Payment already recorded.",
+        });
+      }
+
+      console.error("[MEIPORUL WEBHOOK] Purchase update conflict");
+
       return NextResponse.json(
         { error: "Purchase status changed during processing." },
         { status: 409 }
       );
     }
 
+    console.log("[MEIPORUL WEBHOOK] PAYMENT SUCCESSFULLY RECORDED");
+
     return NextResponse.json({
       success: true,
       message: "Payment recorded successfully.",
     });
   } catch (error) {
-    console.error("RAZORPAY WEBHOOK ERROR:", error);
+    console.error("[MEIPORUL WEBHOOK] Processing error:", error);
 
     return NextResponse.json(
       { error: "Webhook processing failed." },
