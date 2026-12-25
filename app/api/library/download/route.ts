@@ -173,12 +173,32 @@ export async function POST(request: Request) {
       );
     }
 
-    // 6. Payment integration will be added later
-    if (Number(product.price_inr) !== 0) {
-      return NextResponse.json(
-        { error: "Payment is required for this PDF." },
-        { status: 402 }
-      );
+    // 6. Verify paid PDF entitlement
+    // Free PDFs remain accessible without a purchase.
+    if (Number(product.price_inr) > 0) {
+      const { data: purchases, error: purchaseError } = await admin
+        .from("purchases")
+        .select("id")
+        .eq("user_id", user.id)
+        .eq("product_id", product.id)
+        .eq("status", "paid")
+        .limit(1);
+
+      if (purchaseError) {
+        console.error("PURCHASE ACCESS CHECK ERROR:", purchaseError);
+
+        return NextResponse.json(
+          { error: "Could not verify your purchase. Please try again." },
+          { status: 500 }
+        );
+      }
+
+      if (!purchases || purchases.length === 0) {
+        return NextResponse.json(
+          { error: "Please purchase this PDF before downloading." },
+          { status: 402 }
+        );
+      }
     }
 
     // 7. RECORD STUDENT CONSENT IN SUPABASE
